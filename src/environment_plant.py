@@ -6,7 +6,7 @@ sensors.py (outputs) and actuators.py (inputs).
 """
 import numpy as np
 from . import config as cfg
-from .utils import (skew, quat_normalize, quat_to_dcm, quat_xi, rk4_step, lvlh_dcm)
+from .utils import (skew, cross3, quat_normalize, quat_to_dcm, quat_xi, rk4_step, lvlh_dcm)
 
 
 # =====================================================================
@@ -92,7 +92,7 @@ def gravity_gradient_torque(r_body, J=cfg.J):
     """r_body: position vector of the satellite expressed in the body frame."""
     rn = np.linalg.norm(r_body)
     r_hat = r_body / rn
-    return 3 * cfg.MU / rn**3 * np.cross(r_hat, J @ r_hat)
+    return 3 * cfg.MU / rn**3 * cross3(r_hat, J @ r_hat)
 
 
 # =====================================================================
@@ -120,10 +120,10 @@ class SatelliteAttitude:
         q, w, hw = x[:4], x[4:7], x[7:10]
         C = quat_to_dcm(q)
         b_body = C @ b_eci
-        tau = -u_w + np.cross(m_mtq, b_body)
+        tau = -u_w + cross3(m_mtq, b_body)
         if self.disturbances:
-            tau = tau + gravity_gradient_torque(C @ r_eci, self.J) + np.cross(self.m_res, b_body)
-        w_dot = self.J_inv @ (-np.cross(w, self.J @ w + hw) + tau)
+            tau = tau + gravity_gradient_torque(C @ r_eci, self.J) + cross3(self.m_res, b_body)
+        w_dot = self.J_inv @ (-cross3(w, self.J @ w + hw) + tau)
         q_dot = 0.5 * quat_xi(q) @ w
         return np.concatenate([q_dot, w_dot, u_w])
 

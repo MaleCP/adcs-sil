@@ -11,6 +11,14 @@ def skew(v):
                      [-v[1], v[0], 0]])
 
 
+def cross3(a, b):
+    """Cross product of two 3-vectors. Same result as np.cross but much faster for
+    small arrays (np.cross has a lot of overhead, and we call it millions of times)."""
+    return np.array([a[1] * b[2] - a[2] * b[1],
+                     a[2] * b[0] - a[0] * b[2],
+                     a[0] * b[1] - a[1] * b[0]])
+
+
 def quat_normalize(q):
     return q / np.linalg.norm(q)
 
@@ -19,7 +27,7 @@ def quat_mult(q, p):
     """Quaternion product q (x) p, such that C(q (x) p) = C(q) C(p)."""
     qv, q4 = q[:3], q[3]
     pv, p4 = p[:3], p[3]
-    return np.concatenate([q4 * pv + p4 * qv - np.cross(qv, pv),
+    return np.concatenate([q4 * pv + p4 * qv - cross3(qv, pv),
                            [q4 * p4 - qv @ pv]])
 
 
