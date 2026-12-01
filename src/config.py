@@ -16,8 +16,6 @@ RAAN0 = 0.0
 N_ORBIT = np.sqrt(MU / A_ORBIT**3)     # mean motion [rad/s]
 T_ORBIT = 2 * np.pi / N_ORBIT
 
-print(f"Orbit period: {T_ORBIT:.2f} s")
-
 # ---------- Satellite (3U CubeSat, both satellites identical) ----------
 MASS = 4.0
 J = np.diag([0.0333, 0.0333, 0.0067])  # [kg m^2], z is the long axis
@@ -35,3 +33,6 @@ DT_FSW = 0.1                 # flight software step: 10 Hz
 # ---------- Formation (safety ellipse in the chief LVLH frame) ----------
 ELLIPSE_A = 250.0            # radial semi-axis [m]; along-track amplitude is 2A
 ELLIPSE_B = 250.0            # cross-track amplitude [m]
+
+# ---------- Flight software gains ----------
+K_BDOT = 3e4                 # B-dot gain [A m^2 s / T], chosen with scripts/tune_bdot.py
