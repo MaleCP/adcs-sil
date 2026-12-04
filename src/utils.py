@@ -41,6 +41,38 @@ def quat_to_dcm(q):
     return (q4**2 - qv @ qv) * np.eye(3) + 2 * np.outer(qv, qv) - 2 * q4 * skew(qv)
 
 
+def quat_from_axis_angle(axis, angle):
+    """Quaternion (scalar last) of a rotation of `angle` [rad] about `axis`."""
+    axis = np.asarray(axis, dtype=float)
+    axis = axis / np.linalg.norm(axis)
+    return np.concatenate([axis * np.sin(angle / 2), [np.cos(angle / 2)]])
+
+
+def dcm_to_quat(C):
+    """Inverse of quat_to_dcm (Shepperd's method: it starts from the largest of the
+    four components, so it stays accurate for any rotation)."""
+    tr = np.trace(C)
+    i = np.argmax([C[0, 0], C[1, 1], C[2, 2], tr])
+    if i == 3:                                  # q4 is the largest
+        q4 = 0.5 * np.sqrt(1 + tr)
+        q = [(C[1, 2] - C[2, 1]) / (4 * q4),
+             (C[2, 0] - C[0, 2]) / (4 * q4),
+             (C[0, 1] - C[1, 0]) / (4 * q4), q4]
+    elif i == 0:                                # q1 is the largest
+        q1 = 0.5 * np.sqrt(1 + 2 * C[0, 0] - tr)
+        q = [q1, (C[0, 1] + C[1, 0]) / (4 * q1),
+             (C[0, 2] + C[2, 0]) / (4 * q1), (C[1, 2] - C[2, 1]) / (4 * q1)]
+    elif i == 1:                                # q2 is the largest
+        q2 = 0.5 * np.sqrt(1 + 2 * C[1, 1] - tr)
+        q = [(C[0, 1] + C[1, 0]) / (4 * q2), q2,
+             (C[1, 2] + C[2, 1]) / (4 * q2), (C[2, 0] - C[0, 2]) / (4 * q2)]
+    else:                                       # q3 is the largest
+        q3 = 0.5 * np.sqrt(1 + 2 * C[2, 2] - tr)
+        q = [(C[0, 2] + C[2, 0]) / (4 * q3), (C[1, 2] + C[2, 1]) / (4 * q3),
+             q3, (C[0, 1] - C[1, 0]) / (4 * q3)]
+    return np.array(q)
+
+
 def quat_xi(q):
     """Xi(q) such that q_dot = 0.5 * Xi(q) @ omega  (omega in body frame)."""
     qv, q4 = q[:3], q[3]
