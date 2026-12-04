@@ -1,17 +1,41 @@
 """FLIGHT SOFTWARE: runs on the "onboard computer" at DT_FSW (10 Hz).
 
-RULE: this file must never import environment_plant.py or read any true state.
-Its only inputs are the sensor packets and its only outputs are actuator commands.
+RULE: this file must never import the plant or the sensor models, and never read a
+true state. Its only inputs are the sensor packets and its only outputs are
+actuator commands.
+
+Modes:  DETUMBLE (B-dot, magnetorquers only)  ->  POINTING (nadir, wheels + dumping)
 """
 import numpy as np
 from . import config as cfg
+from .utils import (cross3, quat_mult, quat_inv, quat_to_dcm, dcm_to_quat)
 
 
+# =====================================================================
+# Reference attitude: chief pointing at nadir
+# =====================================================================
+def nadir_reference(r, v):
+    """Reference quaternion (inertial -> reference body) and reference angular rate
+    (written in the reference body frame), from the orbit position r and velocity v.
+    Body z points to the Earth, body y is minus the orbit normal, x completes
+    (it points roughly along the velocity)."""
+    z_b = -r / np.linalg.norm(r)
+    h = np.cross(r, v)
+    y_b = -h / np.linalg.norm(h)
+    x_b = np.cross(y_b, z_b)
+    C_ref = np.vstack([x_b, y_b, z_b])             # rows = body axes in the inertial frame
+    w_inertial = h / np.dot(r, r)                  # orbital angular velocity vector
+    return dcm_to_quat(C_ref), C_ref @ w_inertial
+
+
+# =====================================================================
+# Controllers
+# =====================================================================
 class BDotController:
     """Detumbling law  m = -k * b_dot.
-    b_dot is the time derivative of the measured magnetic field (in the body frame).
-    It is computed by finite differences and smoothed with a first-order low-pass
-    filter, because the magnetometer noise gets amplified by the derivative."""
+    b_dot is the time derivative of the measured magnetic field (body frame), computed by
+    finite differences and smoothed with a first-order low-pass filter, because the
+    derivative amplifies the magnetometer noise."""
 
     def __init__(self, k, dt=cfg.DT_FSW, tau_filter=2.0):
         self.k = k
@@ -30,15 +54,79 @@ class BDotController:
         return -self.k * self.bdot_filt        # magnetic dipole command [A m^2]
 
 
-class FlightSoftware:
-    """Top-level FSW. For now it has a single mode (DETUMBLE); the pointing mode and
-    the estimator will be added in the next milestones."""
+class PointingController:
+    """Non-linear quaternion feedback with an integral term and anti-windup.
 
-    def __init__(self, k_bdot):
-        self.mode = "DETUMBLE"
-        self.bdot = BDotController(k_bdot)
+    error quaternion   q_e = q (x) q_ref^-1       (rotation from reference to actual body)
+    rate error         w_e = w - C(q_e) w_ref
+    desired torque     tau = -Kp q_e,v - Kd w_e - Ki xi
+    wheel torque       u   = -tau - w x (J w + h_w)     (cancels the gyroscopic term)
+    The sign of q_e,4 is used to always take the short way round.
+    The integral term is only active for small errors (|q_e,v| < Q_INT): during a large slew
+    it would just accumulate and cause a big overshoot. On top of that, back-calculation
+    anti-windup bleeds the integrator whenever the wheel torque saturates."""
+
+    def __init__(self, J=cfg.J, wn=cfg.OMEGA_N, zeta=cfg.ZETA, c=cfg.KI_C,
+                 k_aw=cfg.K_AW, u_max=cfg.U_W_MAX):
+        self.J = J
+        Jd = np.diag(J)
+        self.Kp = 2 * wn**2 * Jd
+        self.Kd = 2 * zeta * wn * Jd
+        self.Ki = 2 * c * Jd
+        self.k_aw = k_aw
+        self.u_max = u_max
+        self.xi = np.zeros(3)                  # integral state
+        self.q_e = np.array([0, 0, 0, 1.0])    # last error quaternion (for telemetry)
+
+    def update(self, q, w, hw, q_ref, w_ref, dt):
+        q_e = quat_mult(q, quat_inv(q_ref))
+        if q_e[3] < 0:                         # shortest rotation
+            q_e = -q_e
+        self.q_e = q_e
+        w_e = w - quat_to_dcm(q_e) @ w_ref
+        tau = -self.Kp * q_e[:3] - self.Kd * w_e - self.Ki * self.xi
+        u_cmd = -tau - cross3(w, self.J @ w + hw)
+        u_sat = np.clip(u_cmd, -self.u_max, self.u_max)
+        if np.linalg.norm(q_e[:3]) > cfg.Q_INT:
+            self.xi[:] = 0.0                   # large error: integral switched off
+        else:                                  # small error: integrate + anti-windup
+            self.xi += dt * (q_e[:3] + self.k_aw * (u_sat - u_cmd) / self.Ki)
+        return u_sat
+
+
+def momentum_dumping(b, hw, k_h=cfg.K_H):
+    """Magnetic dipole that produces a torque -k_h * hw (only the part of hw that is
+    perpendicular to b can be dumped, since m x b is always perpendicular to b)."""
+    return -(k_h / (b @ b)) * cross3(b, hw)
+
+
+# =====================================================================
+# Top level
+# =====================================================================
+class FlightSoftware:
+    def __init__(self, k_bdot=cfg.K_BDOT, start_mode="DETUMBLE", dt=cfg.DT_FSW):
+        self.mode = start_mode
+        self.dt = dt
+        self.bdot = BDotController(k_bdot, dt=dt)
+        self.pointing = PointingController()
+        self._below = 0                        # consecutive ticks with low rate
+        self.last = {}                         # telemetry for plots
 
     def step(self, packet):
         """packet: dict with the sensor readings. Returns a dict with the commands."""
-        m_cmd = self.bdot.update(packet["b_body"])
-        return {"u_w": np.zeros(3), "m_mtq": m_cmd}
+        b = packet["b_body"]
+        # ---- mode logic ----
+        if self.mode == "DETUMBLE" and "w" in packet:
+            if np.linalg.norm(packet["w"]) < np.deg2rad(cfg.W_SWITCH):
+                self._below += 1
+            else:
+                self._below = 0
+            if self._below >= cfg.N_SWITCH:
+                self.mode = "POINTING"
+        # ---- commands ----
+        if self.mode == "DETUMBLE":
+            return {"u_w": np.zeros(3), "m_mtq": self.bdot.update(b), "mode": self.mode}
+        q_ref, w_ref = nadir_reference(packet["r_eci"], packet["v_eci"])
+        u = self.pointing.update(packet["q"], packet["w"], packet["hw"], q_ref, w_ref, self.dt)
+        m = momentum_dumping(b, packet["hw"])
+        return {"u_w": u, "m_mtq": m, "mode": self.mode}

@@ -36,3 +36,17 @@ ELLIPSE_B = 250.0            # cross-track amplitude [m]
 
 # ---------- Flight software gains ----------
 K_BDOT = 3e4                 # B-dot gain [A m^2 s / T], chosen with scripts/tune_bdot.py
+
+# Pointing controller (PID on the error quaternion, tuned like a 2nd order system)
+OMEGA_N = 0.1                # natural frequency [rad/s]
+ZETA = 0.7                   # damping ratio
+KI_C = 1e-4                  # integral gain c = Ki/(2J) [1/s^3]; stability needs c < 2*zeta*omega_n^3
+K_AW = 1.0                   # anti-windup back-calculation rate [1/s]
+Q_INT = 0.05                 # the integral term is only active if |q_e,v| < Q_INT (about 6 deg)
+
+# Momentum dumping with the magnetorquers
+K_H = 1e-3                   # dumping rate [1/s]
+
+# Mode switch: B-dot -> pointing when the rate stays below this for N_SWITCH FSW ticks
+W_SWITCH = 1.0               # [deg/s]
+N_SWITCH = 50                # 50 ticks at 10 Hz = 5 s
