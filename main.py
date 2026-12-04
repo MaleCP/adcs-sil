@@ -13,9 +13,10 @@ from src.environment_plant import (SatelliteAttitude, circular_orbit_initial_sta
                                    magnetic_field_eci)
 import sys
 from src.utils import quat_to_dcm
-from src.sensors import Magnetometer
-from src.flight_software import FlightSoftware
-from src.actuators import limit_magnetorquers
+from src.sensors import Magnetometer, SensorSuite
+from src.flight_software import FlightSoftware, nadir_reference
+from src.actuators import limit_magnetorquers, limit_wheels
+from src.utils import quat_mult, quat_inv, quat_from_axis_angle
 from tests.test_plant import cw_vs_nonlinear
 
 OUT = "results"
@@ -65,7 +66,7 @@ def stage_m1_formation(n_orbits=5):
     for a in ax: a.grid(alpha=0.3)
     fig.suptitle("M1: CW model vs nonlinear two-body relative motion")
     fig.tight_layout(); fig.savefig(f"{OUT}/m1_cw_vs_nonlinear.png", dpi=150); plt.close(fig)
-    print(f"CW error after {n_orbits} orbits: max {err.max()*100:.1f} cm; "
+    print(f"M1: CW error after {n_orbits} orbits: max {err.max()*100:.1f} cm; "
           f"separation min {sep.min():.0f} m")
 
 
@@ -117,9 +118,90 @@ def stage_m2_detumble(n_orbits=1.2):
               f"({t_hit/cfg.T_ORBIT:.2f} orbits), final |w| = {w_norm[-1]:.2f} deg/s")
 
 
+def pointing_error_deg(q, r, v):
+    """TRUE pointing error w.r.t. nadir. Analysis only: the FSW never sees this."""
+    q_ref, _ = nadir_reference(r, v)
+    q_e = quat_mult(q, quat_inv(q_ref))
+    return np.rad2deg(2 * np.arccos(min(1.0, abs(q_e[3]))))
+
+
+def sil_loop(sat, fsw, T, dt, log_every=100):
+    """Closed loop: truth plant every `dt`, flight software every DT_FSW.
+    Returns a dictionary of telemetry (truth values are logged only for the plots)."""
+    suite = SensorSuite(ideal_attitude=True)
+    r, v = circular_orbit_initial_state()
+    n_fsw = max(1, round(cfg.DT_FSW / dt))
+    u = np.zeros(3); m = np.zeros(3); t = 0.0
+    log = {k: [] for k in ("t", "w", "err", "hw", "u", "m", "mode")}
+    for k in range(int(T / dt)):
+        if k % n_fsw == 0:                                       # ---- FSW tick ----
+            b_true = quat_to_dcm(sat.q) @ magnetic_field_eci(r, t)
+            cmd = fsw.step(suite.measure(sat, r, v, b_true))     # noisy/limited inputs only
+            u = limit_wheels(cmd["u_w"], sat.hw)                 # hardware limits
+            m = limit_magnetorquers(cmd["m_mtq"])
+        sat.step(dt, r, t, u_w=u, m_mtq=m)                       # ---- truth plant ----
+        r, v = propagate_two_body(r, v, dt)
+        t += dt
+        if k % log_every == 0:
+            log["t"].append(t); log["w"].append(np.rad2deg(np.linalg.norm(sat.w)))
+            log["err"].append(pointing_error_deg(sat.q, r, v)); log["hw"].append(sat.hw.copy())
+            log["u"].append(u.copy()); log["m"].append(m.copy()); log["mode"].append(fsw.mode)
+    return {k: (np.array(x) if k != "mode" else x) for k, x in log.items()}
+
+
+def stage_m3_acquisition(T=1500.0):
+    """Pointing acquisition at the worst case (about 180 deg of initial error).
+    Plant at 100 Hz, FSW at 10 Hz, starting directly in POINTING mode."""
+    q0 = quat_from_axis_angle([1, 1, 1], np.deg2rad(120))
+    sat = SatelliteAttitude(q0, np.deg2rad([0.3, -0.2, 0.25]))
+    fsw = FlightSoftware(start_mode="POINTING")
+    L = sil_loop(sat, fsw, T, cfg.DT_SIM)
+    fig, ax = plt.subplots(3, 1, figsize=(8, 8), sharex=True)
+    ax[0].semilogy(L["t"], L["err"]); ax[0].set_ylabel("pointing error [deg]")
+    ax[0].axhline(2.0, color="r", ls="--", label="2 deg requirement"); ax[0].legend()
+    ax[1].plot(L["t"], L["u"] * 1e3); ax[1].set_ylabel("wheel torque [mN m]")
+    ax[1].axhline(cfg.U_W_MAX * 1e3, color="k", ls=":"); ax[1].axhline(-cfg.U_W_MAX * 1e3, color="k", ls=":")
+    ax[1].legend(["x", "y", "z"])
+    ax[2].plot(L["t"], L["hw"] * 1e3); ax[2].set_ylabel("wheel momentum [mN m s]")
+    ax[2].set_xlabel("time [s]")
+    for a in ax: a.grid(alpha=0.3)
+    fig.suptitle("M3: nadir pointing acquisition (ideal attitude sensors)")
+    fig.tight_layout(); fig.savefig(f"{OUT}/m3_acquisition.png", dpi=150); plt.close(fig)
+    i2 = np.argmax(L["err"] < 2.0)
+    print(f"M3 acquisition: error < 2 deg after {L['t'][i2]:.0f} s, "
+          f"final error {L['err'][-1]:.3f} deg, max wheel torque {np.abs(L['u']).max()*1e3:.2f} mN m")
+
+
+def stage_m3_long(n_orbits=10, dt=0.1):
+    """Full sequence: tumble -> B-dot -> pointing, for many orbits.
+    Uses dt = 0.1 s for the plant (the dynamics are slow), so that 10 orbits run in
+    a reasonable time; the FSW is called at every step, which is its 10 Hz rate."""
+    sat = SatelliteAttitude([0, 0, 0, 1], np.deg2rad([10, 10, 10]))
+    fsw = FlightSoftware(start_mode="DETUMBLE", dt=dt)
+    L = sil_loop(sat, fsw, n_orbits * cfg.T_ORBIT, dt, log_every=100)
+    t_orb = L["t"] / cfg.T_ORBIT
+    i_sw = L["mode"].index("POINTING")
+    fig, ax = plt.subplots(4, 1, figsize=(9, 10), sharex=True)
+    ax[0].semilogy(t_orb, L["w"]); ax[0].set_ylabel("|w| [deg/s]")
+    ax[1].semilogy(t_orb, L["err"]); ax[1].set_ylabel("pointing error [deg]")
+    ax[1].axhline(2.0, color="r", ls="--")
+    ax[2].plot(t_orb, L["hw"] * 1e3); ax[2].set_ylabel("wheel momentum [mN m s]")
+    ax[2].axhline(0.8 * cfg.H_W_MAX * 1e3, color="r", ls="--", label="80% of limit"); ax[2].legend()
+    ax[3].plot(t_orb, L["m"]); ax[3].set_ylabel("magnetorquer [A m^2]"); ax[3].set_xlabel("orbits")
+    for a in ax:
+        a.grid(alpha=0.3); a.axvline(t_orb[i_sw], color="g", ls=":")
+    fig.suptitle(f"M3: detumble -> nadir pointing, {n_orbits} orbits (green: mode switch)")
+    fig.tight_layout(); fig.savefig(f"{OUT}/m3_long_run.png", dpi=150); plt.close(fig)
+    settled = L["t"] > L["t"][i_sw] + 1500
+    print(f"M3 long run: switch to POINTING at {t_orb[i_sw]:.2f} orbits; "
+          f"after settling, error 95% = {np.percentile(L['err'][settled], 95):.3f} deg, "
+          f"max |h_w| = {np.abs(L['hw']).max()*1e3:.2f} mN m s (limit {cfg.H_W_MAX*1e3:.0f})")
+
+
 if __name__ == "__main__":
     stages = {"m1": [stage_m1_free_tumble, stage_m1_formation],
-              "m2": [stage_m2_detumble]}
+              "m2": [stage_m2_detumble],
+              "m3": [stage_m3_acquisition, stage_m3_long]}
     wanted = sys.argv[1:] or list(stages)           # python main.py m2  -> only M2
     for name in wanted:
         for stage in stages[name]:
