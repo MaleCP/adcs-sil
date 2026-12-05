@@ -6,6 +6,7 @@ sensors.py (outputs) and actuators.py (inputs).
 """
 import numpy as np
 from . import config as cfg
+from . import models
 from .utils import (skew, cross3, quat_normalize, quat_to_dcm, quat_xi, rk4_step, lvlh_dcm)
 
 
@@ -78,14 +79,8 @@ def lvlh_to_eci(rel, r_c, v_c):
 # Environment: magnetic field and disturbance torques
 # =====================================================================
 def magnetic_field_eci(r, t):
-    """Tilted dipole model. The dipole axis rotates with the Earth.
-    The dipole moment points roughly to the geographic south, hence the minus sign."""
-    m_hat = -np.array([np.sin(cfg.DIPOLE_TILT) * np.cos(cfg.W_EARTH * t),
-                       np.sin(cfg.DIPOLE_TILT) * np.sin(cfg.W_EARTH * t),
-                       np.cos(cfg.DIPOLE_TILT)])
-    rn = np.linalg.norm(r)
-    r_hat = r / rn
-    return cfg.B0 * (cfg.R_E / rn)**3 * (3 * (m_hat @ r_hat) * r_hat - m_hat)
+    """True magnetic field (see models.py)."""
+    return models.magnetic_field_eci(r, t)
 
 
 def gravity_gradient_torque(r_body, J=cfg.J):

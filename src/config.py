@@ -50,3 +50,20 @@ K_H = 1e-3                   # dumping rate [1/s]
 # Mode switch: B-dot -> pointing when the rate stays below this for N_SWITCH FSW ticks
 W_SWITCH = 1.0               # [deg/s]
 N_SWITCH = 50                # 50 ticks at 10 Hz = 5 s
+
+# ---------- M4: sensors, models and estimator ----------
+SUN_DIR_ECI = np.array([1.0, 0.0, 0.0])   # Sun direction (inertial, constant over a few orbits).
+                                          # It lies in the orbit plane: beta = 0, longest eclipse
+GYRO_ARW = 1.7e-4            # gyro noise density [rad/s/sqrt(Hz)]
+GYRO_BIAS_RW = 1e-7          # gyro bias random walk [rad/s^1.5]
+GYRO_BIAS0 = np.deg2rad(0.05)  # initial bias, 1 sigma per axis [rad/s]
+MAG_NOISE = 100e-9           # magnetometer noise [T]
+MAG_BIAS = 300e-9            # magnetometer fixed bias, 1 sigma [T]
+SUN_NOISE = np.deg2rad(0.5)  # Sun sensor error, 1 sigma [rad]
+# the flight software uses an imperfect onboard model of the magnetic field
+DIPOLE_TILT_MODEL = np.deg2rad(10.0)
+B0_MODEL = 3.0e-5
+# complementary filter gains (TRIAD vs gyro)
+KP_EST = 0.01                # [1/s]
+KI_EST = KP_EST**2 / 4       # [1/s^2], critically damped
+TRIAD_MIN_SIN = 0.5          # skip TRIAD if sin(angle between Sun and B) is smaller
