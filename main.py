@@ -13,6 +13,7 @@ from src.environment_plant import (SatelliteAttitude, circular_orbit_initial_sta
                                    magnetic_field_eci)
 import sys
 from src.utils import quat_to_dcm
+from src import models
 from src.sensors import Magnetometer, SensorSuite
 from src.flight_software import FlightSoftware, nadir_reference
 from src.actuators import limit_magnetorquers, limit_wheels
@@ -66,7 +67,7 @@ def stage_m1_formation(n_orbits=5):
     for a in ax: a.grid(alpha=0.3)
     fig.suptitle("M1: CW model vs nonlinear two-body relative motion")
     fig.tight_layout(); fig.savefig(f"{OUT}/m1_cw_vs_nonlinear.png", dpi=150); plt.close(fig)
-    print(f"M1: CW error after {n_orbits} orbits: max {err.max()*100:.1f} cm; "
+    print(f"CW error after {n_orbits} orbits: max {err.max()*100:.1f} cm; "
           f"separation min {sep.min():.0f} m")
 
 
@@ -125,18 +126,19 @@ def pointing_error_deg(q, r, v):
     return np.rad2deg(2 * np.arccos(min(1.0, abs(q_e[3]))))
 
 
-def sil_loop(sat, fsw, T, dt, log_every=100):
+def sil_loop(sat, fsw, T, dt, log_every=100, ideal=True):
     """Closed loop: truth plant every `dt`, flight software every DT_FSW.
+    ideal=True: the FSW gets the exact attitude (M3). ideal=False: it only gets gyro,
+    magnetometer and Sun sensor and has to estimate the attitude (M4).
     Returns a dictionary of telemetry (truth values are logged only for the plots)."""
-    suite = SensorSuite(ideal_attitude=True)
     r, v = circular_orbit_initial_state()
     n_fsw = max(1, round(cfg.DT_FSW / dt))
+    suite = SensorSuite(ideal_attitude=ideal, dt=n_fsw * dt)
     u = np.zeros(3); m = np.zeros(3); t = 0.0
-    log = {k: [] for k in ("t", "w", "err", "hw", "u", "m", "mode")}
+    log = {k: [] for k in ("t", "w", "err", "est_err", "bias_err", "ecl", "hw", "u", "m", "mode")}
     for k in range(int(T / dt)):
         if k % n_fsw == 0:                                       # ---- FSW tick ----
-            b_true = quat_to_dcm(sat.q) @ magnetic_field_eci(r, t)
-            cmd = fsw.step(suite.measure(sat, r, v, b_true))     # noisy/limited inputs only
+            cmd = fsw.step(suite.measure(sat, r, v, t))          # noisy/limited inputs only
             u = limit_wheels(cmd["u_w"], sat.hw)                 # hardware limits
             m = limit_magnetorquers(cmd["m_mtq"])
         sat.step(dt, r, t, u_w=u, m_mtq=m)                       # ---- truth plant ----
@@ -146,6 +148,13 @@ def sil_loop(sat, fsw, T, dt, log_every=100):
             log["t"].append(t); log["w"].append(np.rad2deg(np.linalg.norm(sat.w)))
             log["err"].append(pointing_error_deg(sat.q, r, v)); log["hw"].append(sat.hw.copy())
             log["u"].append(u.copy()); log["m"].append(m.copy()); log["mode"].append(fsw.mode)
+            log["ecl"].append(models.in_eclipse(r))
+            if fsw.q_hat is None:
+                log["est_err"].append(np.nan)
+            else:
+                q_e = quat_mult(fsw.q_hat, quat_inv(sat.q))
+                log["est_err"].append(np.rad2deg(2 * np.arccos(min(1.0, abs(q_e[3])))))
+            log["bias_err"].append(np.rad2deg(np.linalg.norm(fsw.est.bias - suite.gyro.bias)))
     return {k: (np.array(x) if k != "mode" else x) for k, x in log.items()}
 
 
@@ -198,10 +207,51 @@ def stage_m3_long(n_orbits=10, dt=0.1):
           f"max |h_w| = {np.abs(L['hw']).max()*1e3:.2f} mN m s (limit {cfg.H_W_MAX*1e3:.0f})")
 
 
+def stage_m4_estimation(n_orbits=4, dt=0.1):
+    """Full sequence (tumble -> B-dot -> pointing) with REAL sensors: gyro with bias drift,
+    noisy magnetometer and Sun sensor (none in eclipse), TRIAD + gyro filter in the FSW.
+    Two cases: (A) the onboard magnetic model has a 1 deg dipole-tilt error (default),
+    (B) the onboard model is perfect. This shows what limits the accuracy."""
+    results = {}
+    for name, perfect in (("A: 1 deg model error", False), ("B: perfect model", True)):
+        saved = (cfg.DIPOLE_TILT_MODEL, cfg.B0_MODEL)
+        if perfect:
+            cfg.DIPOLE_TILT_MODEL, cfg.B0_MODEL = cfg.DIPOLE_TILT, cfg.B0
+        sat = SatelliteAttitude([0, 0, 0, 1], np.deg2rad([10, 10, 10]))
+        fsw = FlightSoftware(start_mode="DETUMBLE", dt=dt)
+        results[name] = sil_loop(sat, fsw, n_orbits * cfg.T_ORBIT, dt, log_every=100, ideal=False)
+        cfg.DIPOLE_TILT_MODEL, cfg.B0_MODEL = saved
+    fig, ax = plt.subplots(3, 1, figsize=(9, 9), sharex=True)
+    for name, L in results.items():
+        t_orb = L["t"] / cfg.T_ORBIT
+        ax[0].semilogy(t_orb, L["err"], label=name)
+        ax[1].plot(t_orb, L["est_err"], label=name)
+    L = results["A: 1 deg model error"]; t_orb = L["t"] / cfg.T_ORBIT
+    ax[2].plot(t_orb, L["bias_err"]); ax[2].set_ylabel("gyro bias error [deg/s]")
+    ax[0].axhline(2.0, color="r", ls="--"); ax[0].set_ylabel("true pointing error [deg]"); ax[0].legend()
+    ax[1].set_ylabel("attitude estimation error [deg]"); ax[1].set_ylim(0, 8); ax[1].legend()
+    ax[2].set_xlabel("orbits")
+    for a in ax:
+        a.grid(alpha=0.3)
+        ecl = L["ecl"]                               # shade the eclipse
+        a.fill_between(t_orb, 0, 1, where=ecl, transform=a.get_xaxis_transform(), color="k", alpha=0.08)
+    fig.suptitle("M4: estimation with real sensors (grey = eclipse)")
+    fig.tight_layout(); fig.savefig(f"{OUT}/m4_estimation.png", dpi=150); plt.close(fig)
+    for name, L in results.items():
+        i_sw = L["mode"].index("POINTING")
+        steady = L["t"] > 2 * cfg.T_ORBIT
+        sun = steady & ~L["ecl"]; ecl = steady & L["ecl"]
+        print(f"M4 [{name}]: switch at {L['t'][i_sw]/cfg.T_ORBIT:.2f} orbits | after 2 orbits: "
+              f"pointing error 95% = {np.percentile(L['err'][steady], 95):.2f} deg "
+              f"(sun {np.percentile(L['err'][sun], 95):.2f}, eclipse max {L['err'][ecl].max():.2f}) | "
+              f"estimation error 95% = {np.nanpercentile(L['est_err'][steady], 95):.2f} deg")
+
+
 if __name__ == "__main__":
     stages = {"m1": [stage_m1_free_tumble, stage_m1_formation],
               "m2": [stage_m2_detumble],
-              "m3": [stage_m3_acquisition, stage_m3_long]}
+              "m3": [stage_m3_acquisition, stage_m3_long],
+              "m4": [stage_m4_estimation]}
     wanted = sys.argv[1:] or list(stages)           # python main.py m2  -> only M2
     for name in wanted:
         for stage in stages[name]:
