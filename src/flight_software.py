@@ -8,7 +8,8 @@ Modes:  DETUMBLE (B-dot, magnetorquers only)  ->  POINTING (nadir, wheels + dump
 """
 import numpy as np
 from . import config as cfg
-from .utils import (cross3, quat_mult, quat_inv, quat_to_dcm, dcm_to_quat)
+from . import models
+from .utils import (cross3, quat_mult, quat_inv, quat_to_dcm, dcm_to_quat, quat_normalize)
 
 
 # =====================================================================
@@ -26,6 +27,69 @@ def nadir_reference(r, v):
     C_ref = np.vstack([x_b, y_b, z_b])             # rows = body axes in the inertial frame
     w_inertial = h / np.dot(r, r)                  # orbital angular velocity vector
     return dcm_to_quat(C_ref), C_ref @ w_inertial
+
+
+# =====================================================================
+# Attitude estimation: TRIAD + gyro (complementary filter)
+# =====================================================================
+def triad(s_b, b_b, s_i, b_i):
+    """TRIAD attitude from two vector pairs. The Sun (more accurate) is the primary vector.
+    s_b, b_b: measured in the body frame.  s_i, b_i: known in the inertial frame.
+    Returns the quaternion (inertial -> body), or None if the vectors are almost parallel."""
+    def frame(v1, v2):
+        t1 = v1 / np.linalg.norm(v1)
+        t2 = cross3(v1, v2)
+        n2 = np.linalg.norm(t2)
+        if n2 < cfg.TRIAD_MIN_SIN * np.linalg.norm(v1) * np.linalg.norm(v2):
+            return None
+        t2 = t2 / n2
+        return np.column_stack([t1, t2, cross3(t1, t2)])
+    Mb, Mi = frame(s_b, b_b), frame(s_i, b_i)
+    if Mb is None or Mi is None:
+        return None
+    return dcm_to_quat(Mb @ Mi.T)
+
+
+class AttitudeEstimator:
+    """Complementary filter: the gyro propagates the attitude, TRIAD corrects it, and the
+    same correction is used to estimate the gyro bias.
+
+        e      = 2 * vector part of (q_triad (x) q_hat^-1)     (attitude error, body frame)
+        w_corr = gyro - bias_hat + Kp * e
+        bias_hat <- bias_hat - Ki * e * dt
+
+    In eclipse there is no Sun vector: no TRIAD, so it runs on the gyro alone."""
+
+    def __init__(self, dt=cfg.DT_FSW, kp=cfg.KP_EST, ki=cfg.KI_EST):
+        self.dt, self.kp, self.ki = dt, kp, ki
+        self.q = None                          # not initialised until the first TRIAD
+        self.bias = np.zeros(3)
+        self.triad_used = False                # telemetry
+
+    def update(self, gyro, s_b, b_b, t, r_eci):
+        w = gyro - self.bias
+        q_t = None
+        if s_b is not None:                    # Sun available (not in eclipse)
+            b_i = models.magnetic_field_eci(r_eci, t, cfg.DIPOLE_TILT_MODEL, cfg.B0_MODEL)
+            q_t = triad(s_b, b_b, cfg.SUN_DIR_ECI, b_i)
+        self.triad_used = q_t is not None
+        w_corr = w
+        if self.q is None:
+            if q_t is None:
+                return w                       # still no Sun: cannot start yet
+            self.q = q_t                       # first fix; it is then propagated like any other
+        elif q_t is not None:
+            q_err = quat_mult(q_t, quat_inv(self.q))
+            if q_err[3] < 0:
+                q_err = -q_err
+            e = 2 * q_err[:3]
+            w_corr = w + self.kp * e
+            self.bias = self.bias - self.ki * e * self.dt
+        th = np.linalg.norm(w_corr) * self.dt
+        if th > 0:
+            dq = np.concatenate([w_corr / np.linalg.norm(w_corr) * np.sin(th / 2), [np.cos(th / 2)]])
+            self.q = quat_normalize(quat_mult(dq, self.q))     # body-rate propagation
+        return w
 
 
 # =====================================================================
@@ -109,24 +173,39 @@ class FlightSoftware:
         self.dt = dt
         self.bdot = BDotController(k_bdot, dt=dt)
         self.pointing = PointingController()
+        self.est = AttitudeEstimator(dt=dt)
         self._below = 0                        # consecutive ticks with low rate
-        self.last = {}                         # telemetry for plots
+        self.q_hat = None                      # latest attitude estimate (telemetry)
+
+    def _attitude(self, packet):
+        """Attitude and rate used by the controller: the exact ones if the packet has them
+        (ideal sensors, M3 tests), otherwise the ones from the estimator."""
+        if "q" in packet:
+            return packet["q"], packet["w"]
+        w_hat = self.est.update(packet["gyro"], packet["sun_body"], packet["b_body"],
+                                packet["t"], packet["r_eci"])
+        return self.est.q, w_hat
 
     def step(self, packet):
         """packet: dict with the sensor readings. Returns a dict with the commands."""
         b = packet["b_body"]
+        q_hat, w_hat = self._attitude(packet) if ("q" in packet or "gyro" in packet) else (None, None)
+        self.q_hat = q_hat
         # ---- mode logic ----
-        if self.mode == "DETUMBLE" and "w" in packet:
-            if np.linalg.norm(packet["w"]) < np.deg2rad(cfg.W_SWITCH):
+        if self.mode == "DETUMBLE" and w_hat is not None:
+            if np.linalg.norm(w_hat) < np.deg2rad(cfg.W_SWITCH):
                 self._below += 1
             else:
                 self._below = 0
-            if self._below >= cfg.N_SWITCH:
+            # with the estimator, only switch while TRIAD is working (Sun visible), so we do not
+            # start pointing in eclipse with a gyro-only estimate that has not converged yet
+            healthy = q_hat is not None and ("q" in packet or self.est.triad_used)
+            if self._below >= cfg.N_SWITCH and healthy:
                 self.mode = "POINTING"
         # ---- commands ----
         if self.mode == "DETUMBLE":
             return {"u_w": np.zeros(3), "m_mtq": self.bdot.update(b), "mode": self.mode}
         q_ref, w_ref = nadir_reference(packet["r_eci"], packet["v_eci"])
-        u = self.pointing.update(packet["q"], packet["w"], packet["hw"], q_ref, w_ref, self.dt)
+        u = self.pointing.update(q_hat, w_hat, packet["hw"], q_ref, w_ref, self.dt)
         m = momentum_dumping(b, packet["hw"])
         return {"u_w": u, "m_mtq": m, "mode": self.mode}
