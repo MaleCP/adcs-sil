@@ -67,3 +67,8 @@ B0_MODEL = 3.0e-5
 KP_EST = 0.01                # [1/s]
 KI_EST = KP_EST**2 / 4       # [1/s^2], critically damped
 TRIAD_MIN_SIN = 0.5          # skip TRIAD if sin(angle between Sun and B) is smaller
+
+# ---------- M5: formation flying ----------
+REL_POS_NOISE = 1.0          # inter-satellite relative position measurement noise [m], 1 sigma
+ALPHA_REL = 0.02             # relative-state filter gains (alpha-beta with CW prediction)
+BETA_REL = 0.0002

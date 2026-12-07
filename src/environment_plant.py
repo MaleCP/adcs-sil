@@ -7,6 +7,7 @@ sensors.py (outputs) and actuators.py (inputs).
 import numpy as np
 from . import config as cfg
 from . import models
+from .models import cw_propagate   # noqa: F401  (kept here so old imports still work)
 from .utils import (skew, cross3, quat_normalize, quat_to_dcm, quat_xi, rk4_step, lvlh_dcm)
 
 
@@ -43,20 +44,6 @@ def propagate_two_body(r, v, dt):
 # =====================================================================
 # Relative orbit (Clohessy-Wiltshire, closed form)
 # =====================================================================
-def cw_propagate(rel0, t, n=cfg.N_ORBIT):
-    """Exact solution of the CW equations. rel0 = [x, y, z, xd, yd, zd] in the chief
-    LVLH frame (x radial, y along-track, z cross-track). Returns the state at time t."""
-    x0, y0, z0, xd0, yd0, zd0 = rel0
-    s, c = np.sin(n * t), np.cos(n * t)
-    x = (4 - 3 * c) * x0 + s / n * xd0 + 2 / n * (1 - c) * yd0
-    y = 6 * (s - n * t) * x0 + y0 - 2 / n * (1 - c) * xd0 + (4 * s - 3 * n * t) / n * yd0
-    z = z0 * c + zd0 / n * s
-    xd = 3 * n * s * x0 + c * xd0 + 2 * s * yd0
-    yd = 6 * n * (c - 1) * x0 - 2 * s * xd0 + (4 * c - 3) * yd0
-    zd = -z0 * n * s + zd0 * c
-    return np.array([x, y, z, xd, yd, zd])
-
-
 def safety_ellipse_initial_state(alpha=0.0, A=cfg.ELLIPSE_A, B=cfg.ELLIPSE_B, n=cfg.N_ORBIT):
     """Bounded (no drift) relative orbit: x = A cos(th), y = -2A sin(th), z = B cos(th + beta)
     with th = n t + alpha. The no-drift condition is yd0 = -2 n x0.
