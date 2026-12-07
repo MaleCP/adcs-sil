@@ -8,7 +8,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from src import config as cfg
-from src.environment_plant import (SatelliteAttitude, circular_orbit_initial_state,
+from src.environment_plant import (TruthPlant, SatelliteAttitude, circular_orbit_initial_state,
                                    propagate_two_body, gravity_gradient_torque,
                                    magnetic_field_eci)
 import sys
@@ -247,11 +247,67 @@ def stage_m4_estimation(n_orbits=4, dt=0.1):
               f"estimation error 95% = {np.nanpercentile(L['est_err'][steady], 95):.2f} deg")
 
 
+def stage_m5_formation(n_orbits=4, dt=0.1):
+    """Two satellites in closed loop. Both start tumbling and use B-dot, then:
+    - chief: points +z at nadir
+    - deputy: flies the 250 m safety ellipse (Clohessy-Wiltshire) and points +z at the chief.
+    Each satellite has its own flight software and its own (independent) sensors.
+    The deputy also gets a noisy relative position measurement (1 m)."""
+    plant = TruthPlant([0, 0, 0, 1], np.deg2rad([10, 10, 10]),
+                       [0, 0, 0, 1], np.deg2rad([-8, 6, 9]))
+    fsw_c = FlightSoftware(start_mode="DETUMBLE", dt=dt, reference="nadir")
+    fsw_d = FlightSoftware(start_mode="DETUMBLE", dt=dt, reference="chief")
+    suite_c, suite_d = SensorSuite(ideal_attitude=False, dt=dt, seed=0), SensorSuite(ideal_attitude=False, dt=dt, seed=1)
+    cmd_c = (np.zeros(3), np.zeros(3)); cmd_d = (np.zeros(3), np.zeros(3))
+    log = {k: [] for k in ("t", "err_c", "err_d", "sep", "hw_c", "hw_d", "ecl", "rel_err")}
+    for k in range(int(n_orbits * cfg.T_ORBIT / dt)):
+        r_d, v_d = plant.deputy_eci()
+        out_c = fsw_c.step(suite_c.measure(plant.chief, plant.r_c, plant.v_c, plant.t))
+        out_d = fsw_d.step(suite_d.measure(plant.deputy, r_d, v_d, plant.t, rho_true=plant.rel[:3]))
+        cmd_c = (limit_wheels(out_c["u_w"], plant.chief.hw), limit_magnetorquers(out_c["m_mtq"]))
+        cmd_d = (limit_wheels(out_d["u_w"], plant.deputy.hw), limit_magnetorquers(out_d["m_mtq"]))
+        plant.step(dt, cmd_c, cmd_d)
+        if k % 10 == 0:                              # log at 1 Hz (truth only for the plots)
+            r_d, v_d = plant.deputy_eci()
+            los = (plant.r_c - r_d) / np.linalg.norm(plant.r_c - r_d)
+            z_b = quat_to_dcm(plant.deputy.q).T @ np.array([0.0, 0.0, 1.0])
+            log["t"].append(plant.t)
+            log["err_c"].append(pointing_error_deg(plant.chief.q, plant.r_c, plant.v_c))
+            log["err_d"].append(np.rad2deg(np.arccos(np.clip(z_b @ los, -1, 1))))   # boresight error
+            log["sep"].append(np.linalg.norm(plant.rel[:3]))
+            log["hw_c"].append(np.abs(plant.chief.hw).max() * 1e3); log["hw_d"].append(np.abs(plant.deputy.hw).max() * 1e3)
+            log["ecl"].append(models.in_eclipse(plant.r_c))
+            log["rel_err"].append(np.linalg.norm(fsw_d.relnav.x[:3] - plant.rel[:3]))
+    L = {k: np.array(v) for k, v in log.items()}
+    t_orb = L["t"] / cfg.T_ORBIT
+    fig, ax = plt.subplots(3, 1, figsize=(9, 9), sharex=True)
+    ax[0].semilogy(t_orb, L["err_c"], label="chief: nadir pointing error")
+    ax[0].semilogy(t_orb, L["err_d"], label="deputy: boresight error to the chief")
+    ax[0].axhline(3.0, color="r", ls="--", label="3 deg requirement"); ax[0].set_ylabel("pointing error [deg]"); ax[0].legend()
+    ax[1].plot(t_orb, L["sep"]); ax[1].axhline(250, color="r", ls="--", label="250 m requirement")
+    ax[1].set_ylabel("separation [m]"); ax[1].set_ylim(0, 600); ax[1].legend()
+    ax[2].plot(t_orb, L["hw_c"], label="chief"); ax[2].plot(t_orb, L["hw_d"], label="deputy")
+    ax[2].axhline(0.8 * cfg.H_W_MAX * 1e3, color="r", ls="--"); ax[2].set_ylabel("max wheel momentum [mN m s]")
+    ax[2].set_xlabel("orbits"); ax[2].legend()
+    for a in ax:
+        a.grid(alpha=0.3)
+        a.fill_between(t_orb, 0, 1, where=L["ecl"], transform=a.get_xaxis_transform(), color="k", alpha=0.08)
+    fig.suptitle("M5: formation flying, chief at nadir and deputy pointing at the chief (grey = eclipse)")
+    fig.tight_layout(); fig.savefig(f"{OUT}/m5_formation.png", dpi=150); plt.close(fig)
+    steady = L["t"] > 2 * cfg.T_ORBIT
+    print(f"M5: min separation {L['sep'].min():.0f} m | after 2 orbits: chief error 95% = "
+          f"{np.percentile(L['err_c'][steady], 95):.2f} deg, deputy boresight error 95% = "
+          f"{np.percentile(L['err_d'][steady], 95):.2f} deg (max {L['err_d'][steady].max():.2f}) | "
+          f"relative position filter error {L['rel_err'][steady].mean():.2f} m | "
+          f"max wheel momentum {max(L['hw_c'].max(), L['hw_d'].max()):.1f} mN m s")
+
+
 if __name__ == "__main__":
     stages = {"m1": [stage_m1_free_tumble, stage_m1_formation],
               "m2": [stage_m2_detumble],
               "m3": [stage_m3_acquisition, stage_m3_long],
-              "m4": [stage_m4_estimation]}
+              "m4": [stage_m4_estimation],
+              "m5": [stage_m5_formation]}
     wanted = sys.argv[1:] or list(stages)           # python main.py m2  -> only M2
     for name in wanted:
         for stage in stages[name]:
