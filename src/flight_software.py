@@ -9,7 +9,7 @@ Modes:  DETUMBLE (B-dot, magnetorquers only)  ->  POINTING (nadir, wheels + dump
 import numpy as np
 from . import config as cfg
 from . import models
-from .utils import (cross3, quat_mult, quat_inv, quat_to_dcm, dcm_to_quat, quat_normalize)
+from .utils import (lvlh_dcm, cross3, quat_mult, quat_inv, quat_to_dcm, dcm_to_quat, quat_normalize)
 
 
 # =====================================================================
@@ -27,6 +27,53 @@ def nadir_reference(r, v):
     C_ref = np.vstack([x_b, y_b, z_b])             # rows = body axes in the inertial frame
     w_inertial = h / np.dot(r, r)                  # orbital angular velocity vector
     return dcm_to_quat(C_ref), C_ref @ w_inertial
+
+
+# =====================================================================
+# Formation: relative navigation and line-of-sight reference (deputy)
+# =====================================================================
+class RelativeNav:
+    """Smooths the noisy relative position measurement and gives a relative velocity.
+    State x = [rho, rho_dot] in the chief LVLH frame. Each tick it is propagated with the
+    Clohessy-Wiltshire solution and corrected with fixed alpha-beta gains:
+        x <- CW(x, dt);   x_pos += alpha * r;   x_vel += beta/dt * r;   r = rho_meas - x_pos"""
+
+    def __init__(self, dt=cfg.DT_FSW, alpha=cfg.ALPHA_REL, beta=cfg.BETA_REL, n=cfg.N_ORBIT):
+        self.dt, self.alpha, self.beta, self.n = dt, alpha, beta, n
+        self.x = None
+
+    def update(self, rho_meas):
+        if self.x is None:                     # first sample: position only, velocity unknown
+            self.x = np.concatenate([rho_meas, np.zeros(3)])
+            return self.x
+        self.x = models.cw_propagate(self.x, self.dt, self.n)
+        r = rho_meas - self.x[:3]
+        self.x[:3] += self.alpha * r
+        self.x[3:] += self.beta / self.dt * r
+        return self.x
+
+
+def _los_dcm_lvlh(rho):
+    """Reference attitude (LVLH -> body) that points body +z at the chief.
+    Line of sight u = -rho/|rho|; body y = u x (radial axis), body x completes the triad."""
+    u = -rho / np.linalg.norm(rho)
+    y = cross3(u, np.array([1.0, 0.0, 0.0]))
+    y = y / np.linalg.norm(y)                  # fails only if u is radial (never on our ellipse)
+    return np.vstack([cross3(y, u), y, u])
+
+
+def los_reference(x_rel, r_dep, v_dep, dt, n):
+    """Reference quaternion (inertial -> body) and rate (body frame) that make the deputy
+    point +z at the chief. x_rel: filtered relative state [rho, rho_dot] in LVLH.
+    The LVLH frame is built from the deputy's own r, v (it differs from the chief's one by
+    about rho/a = 4e-5 rad, which is negligible)."""
+    D = lvlh_dcm(r_dep, v_dep)                 # inertial -> LVLH
+    C_L = _los_dcm_lvlh(x_rel[:3])             # LVLH -> reference body
+    C_next = _los_dcm_lvlh(models.cw_propagate(x_rel, dt, n)[:3])
+    S = -((C_next - C_L) / dt) @ C_L.T         # = skew(w_rel): rate of the reference vs LVLH
+    w_rel = np.array([S[2, 1], S[0, 2], S[1, 0]])
+    w_ref = w_rel + C_L @ np.array([0.0, 0.0, n])     # + rotation of the LVLH frame itself
+    return dcm_to_quat(C_L @ D), w_ref
 
 
 # =====================================================================
@@ -168,9 +215,12 @@ def momentum_dumping(b, hw, k_h=cfg.K_H):
 # Top level
 # =====================================================================
 class FlightSoftware:
-    def __init__(self, k_bdot=cfg.K_BDOT, start_mode="DETUMBLE", dt=cfg.DT_FSW):
+    def __init__(self, k_bdot=cfg.K_BDOT, start_mode="DETUMBLE", dt=cfg.DT_FSW, reference="nadir"):
+        """reference: "nadir" (chief) or "chief" (deputy: point +z at the other satellite)."""
         self.mode = start_mode
         self.dt = dt
+        self.reference = reference
+        self.relnav = RelativeNav(dt=dt)
         self.bdot = BDotController(k_bdot, dt=dt)
         self.pointing = PointingController()
         self.est = AttitudeEstimator(dt=dt)
@@ -189,6 +239,8 @@ class FlightSoftware:
     def step(self, packet):
         """packet: dict with the sensor readings. Returns a dict with the commands."""
         b = packet["b_body"]
+        if self.reference == "chief" and "rho_meas" in packet:
+            self.relnav.update(packet["rho_meas"])            # keep it converging from the start
         q_hat, w_hat = self._attitude(packet) if ("q" in packet or "gyro" in packet) else (None, None)
         self.q_hat = q_hat
         # ---- mode logic ----
@@ -205,7 +257,10 @@ class FlightSoftware:
         # ---- commands ----
         if self.mode == "DETUMBLE":
             return {"u_w": np.zeros(3), "m_mtq": self.bdot.update(b), "mode": self.mode}
-        q_ref, w_ref = nadir_reference(packet["r_eci"], packet["v_eci"])
+        if self.reference == "chief":
+            q_ref, w_ref = los_reference(self.relnav.x, packet["r_eci"], packet["v_eci"], self.dt, cfg.N_ORBIT)
+        else:
+            q_ref, w_ref = nadir_reference(packet["r_eci"], packet["v_eci"])
         u = self.pointing.update(q_hat, w_hat, packet["hw"], q_ref, w_ref, self.dt)
         m = momentum_dumping(b, packet["hw"])
         return {"u_w": u, "m_mtq": m, "mode": self.mode}
