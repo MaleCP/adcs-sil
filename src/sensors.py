@@ -59,13 +59,17 @@ class SensorSuite:
     Wheel momentum comes from the wheel tachometers, and r, v, t from an onboard orbit
     solution / clock; these are exact here."""
 
-    def __init__(self, ideal_attitude=False, dt=cfg.DT_FSW):
-        self.mag = Magnetometer()
-        self.gyro = Gyro(dt=dt)
-        self.sun = SunSensor()
+    def __init__(self, ideal_attitude=False, dt=cfg.DT_FSW, seed=0):
+        """seed: use a different one for each satellite so their noise and biases differ."""
+        self.mag = Magnetometer(seed=1 + 10 * seed)
+        self.gyro = Gyro(dt=dt, seed=2 + 10 * seed)
+        self.sun = SunSensor(seed=3 + 10 * seed)
+        self.rng_rel = np.random.default_rng(4 + 10 * seed)
         self.ideal_attitude = ideal_attitude
 
-    def measure(self, sat, r_eci, v_eci, t):
+    def measure(self, sat, r_eci, v_eci, t, rho_true=None):
+        """rho_true: true relative position of this satellite w.r.t. the chief in the chief LVLH
+        frame (only for the deputy). It is returned with noise, like an inter-satellite link."""
         C = quat_to_dcm(sat.q)
         b_true = C @ models.magnetic_field_eci(r_eci, t)
         eclipsed = models.in_eclipse(r_eci)
@@ -73,6 +77,8 @@ class SensorSuite:
                   "r_eci": r_eci.copy(), "v_eci": v_eci.copy(),
                   "gyro": self.gyro.measure(sat.w),
                   "sun_body": self.sun.measure(C @ cfg.SUN_DIR_ECI, eclipsed)}
+        if rho_true is not None:
+            packet["rho_meas"] = rho_true + cfg.REL_POS_NOISE * self.rng_rel.normal(size=3)
         if self.ideal_attitude:
             packet["q"] = sat.q.copy()
             packet["w"] = sat.w.copy()
