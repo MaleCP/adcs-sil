@@ -80,7 +80,7 @@ results/                 created by main.py (figures, metrics.json, summary.md)
 Python 3.9 or newer, and the two packages in `requirements.txt` (`numpy`, `matplotlib`).
 
 ```bash
-git clone <this repository>
+git clone <https://github.com/MaleCP/adcs-sil.git>
 cd adcs-sil
 pip install -r requirements.txt
 
